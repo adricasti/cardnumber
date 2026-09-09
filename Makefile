@@ -1,5 +1,5 @@
 CC = clang++
-CFLAGS = -framework PCSC -target arm64-apple-macos11 -std=c++17
+CFLAGS = -framework PCSC -std=c++17
 TARGET = cardnumber
 
 all: $(TARGET)

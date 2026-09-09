@@ -28,6 +28,7 @@
 struct ReaderState {
     std::string name;
     std::string atr;
+    std::string cardInfo;
     bool cardPresent;
     SCARD_READERSTATE state;
 };
@@ -37,12 +38,111 @@ std::mutex displayMutex;
 std::atomic<bool> running(true);
 SCARDCONTEXT hContext;
 
+struct CardSequenceResult {
+    std::string uid;
+    std::string selectResponse;
+    std::string summary;
+};
+
 std::string hexStr(const uint8_t* data, int len) {
     std::stringstream ss;
     ss << std::hex;
     for (int i = 0; i < len; ++i)
         ss << std::setw(2) << std::setfill('0') << (int)data[i];
     return ss.str();
+}
+
+std::string trimStatusWord(const std::string& response) {
+    if (response.size() >= 4 && response.substr(response.size() - 4) == "9000") {
+        return response.substr(0, response.size() - 4);
+    }
+
+    return response;
+}
+
+bool transmitApdu(SCARDHANDLE hCard, DWORD dwProtocol, const uint8_t* apdu, DWORD apduLength, std::string& responseHex) {
+    const SCARD_IO_REQUEST* pci = (dwProtocol == SCARD_PROTOCOL_T1) ? SCARD_PCI_T1 : SCARD_PCI_T0;
+    uint8_t response[258];
+    DWORD responseLength = sizeof(response);
+
+    LONG rv = SCardTransmit(hCard, pci, apdu, apduLength, NULL, response, &responseLength);
+    if (rv != SCARD_S_SUCCESS) {
+        std::stringstream ss;
+        ss << "SCardTransmit failed: 0x" << std::hex << rv;
+        responseHex = ss.str();
+        return false;
+    }
+
+    responseHex = hexStr(response, static_cast<int>(responseLength));
+    return true;
+}
+
+CardSequenceResult readCardSequence(const std::string& readerName) {
+    CardSequenceResult result;
+
+    SCARDHANDLE hCard = 0;
+    DWORD dwProtocol = 0;
+    LONG rv = SCardConnect(hContext, readerName.c_str(), SCARD_SHARE_SHARED, SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &hCard, &dwProtocol);
+    if (rv != SCARD_S_SUCCESS) {
+        std::stringstream ss;
+        ss << "SCardConnect failed: 0x" << std::hex << rv;
+        result.summary = ss.str();
+        return result;
+    }
+
+    const uint8_t getUidApdu[] = {0xFF, 0xCA, 0x00, 0x00, 0x00};
+    const uint8_t selectIssuerApdu[] = {0x00, 0xA4, 0x04, 0x00, 0x00};
+
+    std::string uidResponse;
+    std::string selectResponse;
+    std::string errors;
+
+    if (transmitApdu(hCard, dwProtocol, getUidApdu, sizeof(getUidApdu), uidResponse)) {
+        result.uid = trimStatusWord(uidResponse);
+    } else {
+        errors = uidResponse;
+    }
+
+    if (transmitApdu(hCard, dwProtocol, selectIssuerApdu, sizeof(selectIssuerApdu), selectResponse)) {
+        result.selectResponse = selectResponse;
+    } else {
+        if (!errors.empty()) {
+            errors += " | ";
+        }
+        errors += selectResponse;
+    }
+
+    rv = SCardDisconnect(hCard, SCARD_LEAVE_CARD);
+    if (rv != SCARD_S_SUCCESS) {
+        std::stringstream ss;
+        ss << "SCardDisconnect failed: 0x" << std::hex << rv;
+        if (!errors.empty()) {
+            errors += " | ";
+        }
+        errors += ss.str();
+    }
+
+    std::stringstream ss;
+    ss << "UID: ";
+    if (!result.uid.empty()) {
+        ss << result.uid;
+    } else {
+        ss << "<none>";
+    }
+    ss << " | SELECT: ";
+    if (!result.selectResponse.empty()) {
+        ss << result.selectResponse;
+    } else {
+        ss << "<none>";
+    }
+
+    if (!errors.empty()) {
+        ss << " | " << errors;
+    }
+
+    result.summary = ss.str();
+
+    return result;
 }
 
 void render() {
@@ -54,15 +154,21 @@ void render() {
 
     for (size_t i = 0; i < readers.size(); ++i) {
         bool isLast = (i == readers.size() - 1);
-        std::cout << (isLast ? "\u2514 " : "\u251C "); // └ or ├
-        
+        const char* branch = isLast ? "\u2514 " : "\u251C "; // └ or ├
+
         if (readers[i].cardPresent) {
-            std::cout << ANSI_COLOR_BRIGHT_WHITE << readers[i].name;
+            std::cout << branch << ANSI_COLOR_BRIGHT_WHITE << readers[i].name;
             if (!readers[i].atr.empty()) {
                 std::cout << " (" << readers[i].atr << ")";
             }
         } else {
-             std::cout << ANSI_COLOR_WHITE << readers[i].name;
+            std::cout << branch << ANSI_COLOR_WHITE << readers[i].name;
+        }
+        std::cout << ANSI_COLOR_RESET << ANSI_ERASE_LINE << "\n";
+
+        std::cout << "  ";
+        if (readers[i].cardPresent && !readers[i].cardInfo.empty()) {
+            std::cout << ANSI_COLOR_BRIGHT_WHITE << readers[i].cardInfo;
         }
         std::cout << ANSI_COLOR_RESET << ANSI_ERASE_LINE << "\n";
     }
@@ -72,10 +178,11 @@ void render() {
 void monitorThread() {
     while (running) {
         std::vector<SCARD_READERSTATE> rgReaderStates;
+        std::vector<size_t> newlyPresentReaders;
         
         {
             std::lock_guard<std::mutex> lock(displayMutex);
-             rgReaderStates.resize(readers.size());
+            rgReaderStates.resize(readers.size());
             for (size_t i = 0; i < readers.size(); ++i) {
                 // Initialize clean structure to avoid carrying over garbage
                 memset(&rgReaderStates[i], 0, sizeof(SCARD_READERSTATE));
@@ -92,7 +199,6 @@ void monitorThread() {
         LONG rv = SCardGetStatusChange(hContext, 1000, rgReaderStates.data(), readers.size());
 
         if (rv == SCARD_S_SUCCESS) {
-             bool changed = false;
              std::lock_guard<std::mutex> lock(displayMutex);
              
              for (size_t i = 0; i < readers.size(); ++i) {
@@ -109,14 +215,24 @@ void monitorThread() {
 
                 if (isPresent) {
                     readers[i].atr = hexStr(rgReaderStates[i].rgbAtr, rgReaderStates[i].cbAtr);
+                    if (!wasPresent) {
+                        newlyPresentReaders.push_back(i);
+                    }
                 } else {
                     readers[i].atr.clear();
+                    readers[i].cardInfo.clear();
                 }
 
-                if (wasPresent != isPresent || (isPresent && readers[i].atr != hexStr(rgReaderStates[i].rgbAtr, rgReaderStates[i].cbAtr))) {
-                    changed = true;
-                }
              }
+        }
+
+        for (size_t index : newlyPresentReaders) {
+            CardSequenceResult cardResult = readCardSequence(readers[index].name);
+
+            std::lock_guard<std::mutex> lock(displayMutex);
+            if (index < readers.size() && readers[index].cardPresent) {
+                readers[index].cardInfo = cardResult.summary;
+            }
         }
         
         // Always render to keep UI fresh
@@ -166,6 +282,7 @@ int main() {
         ReaderState rs;
         rs.name = std::string(p);
         rs.cardPresent = false;
+        rs.cardInfo.clear();
         rs.state.szReader = p; // Will be updated in loop, but nice to have
         rs.state.dwCurrentState = SCARD_STATE_UNAWARE;
         readers.push_back(rs);
